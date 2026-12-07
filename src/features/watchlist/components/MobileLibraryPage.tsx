@@ -1,6 +1,6 @@
 import ViewingDateField from '../record-form/ViewingDateField';
 import { validViewingDateDraft, viewingDatePrecision, viewingDateText } from '../../../shared/lib/viewingDate';
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from 'react';
 import type { MobileRoute } from '../../../platform/navigation';
 import type { MediaType, Status, WatchRecord } from '../../../shared/types';
 import { MEDIA_TYPE_VALUES, STATUS_VALUES } from '../../../shared/types';
@@ -12,6 +12,7 @@ import { useTmdbRecordSearch, extractImdbId } from '../record-form/useTmdbRecord
 import {
   applyMobileLibraryQuery, DEFAULT_MOBILE_LIBRARY_PREFERENCES, isRecordFormDirty, MOBILE_LIBRARY_PREFERENCES_KEY,
   normalizeMobilePreferences, type MobileLibraryPreferences, type MobileSortBy,
+  getCachedMobilePreferences, setCachedMobilePreferences, getCachedMobileViewMode, setCachedMobileViewMode,
 } from '../mobileLibraryModel';
 import { getSettingAsync, setSettingAsync } from '../../../shared/lib/database';
 import type { NoticeTone } from '../../../shared/lib/feedback';
@@ -85,7 +86,6 @@ function LibraryToolbar({
   onToggleViewMode: (mode: 'list' | 'poster') => void;
 }) {
   const chips = [
-    ...prefs.statuses.map(value => ({ key: `status-${value}`, label: value, ariaLabel: `移除状态：${value}`, clear: () => setPrefs({ ...prefs, statuses: prefs.statuses.filter(item => item !== value) }) })),
     ...prefs.mediaTypes.map(value => ({ key: `media-${value}`, label: value, ariaLabel: `移除类型：${value}`, clear: () => setPrefs({ ...prefs, mediaTypes: prefs.mediaTypes.filter(item => item !== value) }) })),
     ...(prefs.lock === 'all' ? [] : [{ key: 'lock', label: prefs.lock === 'locked' ? '已锁定' : '未锁定', ariaLabel: '移除锁定筛选', clear: () => setPrefs({ ...prefs, lock: 'all' as const }) }]),
   ];
@@ -204,8 +204,9 @@ function LibraryToolbar({
   </>;
 }
 
-function RecordCard({ record, onOpen, onStatus, onMore, onEpisode }: { record: WatchRecord; onOpen: () => void; onStatus: (status: Status) => void; onMore: (trigger: HTMLButtonElement) => void; onEpisode: MobileEpisodeActionHandler }) {
-  const title = titleOf(record);
+const RecordCard = memo(function RecordCard({ record, onOpen, onStatus, onMore, onEpisode }: { record: WatchRecord; onOpen: () => void; onStatus: (status: Status) => void; onMore: (trigger: HTMLButtonElement) => void; onEpisode: MobileEpisodeActionHandler }) {
+  const titles = displayTitlesOf(record);
+  const title = titles.primary || titles.secondary || '未命名记录';
   const episodic = isMobileEpisodeTrackable(record);
   return <article className="mobile-record-card" data-record-id={record.id}>
     <div className="mobile-record-card-main">
@@ -213,7 +214,7 @@ function RecordCard({ record, onOpen, onStatus, onMore, onEpisode }: { record: W
         {record.posterPath ? <SafePosterImage posterPath={record.posterPath} alt={`${title} 海报`} className="mobile-record-thumbnail" compact autoDownload={false} /> : <div className="mobile-record-thumbnail mobile-poster-fallback" aria-label={`${title} 无海报`}>无图</div>}
         <div className="mobile-record-card-body">
           <div className="mobile-record-title">{title}</div>
-          {displayTitlesOf(record).secondary && <div className="mobile-record-subtitle">{displayTitlesOf(record).secondary}</div>}
+          {titles.secondary && <div className="mobile-record-subtitle">{titles.secondary}</div>}
           <div className="mobile-record-meta">
             <span className="mobile-meta-tag">{record.mediaType}</span>
             <span className={`mobile-meta-tag mobile-status-tag ${record.status === '在看' ? 'watching' : record.status === '已看' ? 'watched' : 'unwatched'}`}>{record.status}</span>
@@ -241,9 +242,24 @@ function RecordCard({ record, onOpen, onStatus, onMore, onEpisode }: { record: W
       </button>
       <button type="button" className="mobile-record-more" aria-label={`更多操作：${title}`} title="更多操作" onClick={event => onMore(event.currentTarget)}><span aria-hidden="true">⋮</span></button>
     </div>
-    <div className="mobile-record-quick-action">{episodic ? <MobileEpisodeQuickAction record={record} onAction={onEpisode} onOpen={onOpen} /> : <button type="button" className={`mobile-primary-button mobile-status-quick-button ${record.status === '已看' ? 'watched' : ''}`} disabled={record.isLocked} onClick={() => onStatus(record.status === '已看' ? '未看' : '已看')}>{record.status === '已看' ? '标为未看' : '标为已看'}</button>}</div>
+    {episodic ? (
+      <div className="mobile-record-quick-action">
+        <MobileEpisodeQuickAction record={record} onAction={onEpisode} onOpen={onOpen} />
+      </div>
+    ) : record.status !== '已看' ? (
+      <div className="mobile-record-quick-action">
+        <button
+          type="button"
+          className="mobile-primary-button mobile-status-quick-button"
+          disabled={record.isLocked}
+          onClick={() => onStatus('已看')}
+        >
+          标为已看
+        </button>
+      </div>
+    ) : null}
   </article>;
-}
+});
 
 function DetailPage({ record, onBack, onEdit, onDelete, onLock, onStatus, onEpisode }: { record: WatchRecord; onBack: () => void; onEdit: () => void; onDelete: () => void; onLock: () => void; onStatus: (status: Status) => void; onEpisode: MobileEpisodeActionHandler }) {
   const title = titleOf(record);
@@ -265,7 +281,16 @@ function DetailPage({ record, onBack, onEdit, onDelete, onLock, onStatus, onEpis
       </div>
     </div>
     <div className="mobile-detail-actions">
-      {!episodic && <button type="button" className="mobile-primary-button" disabled={record.isLocked} onClick={() => onStatus(record.status === '已看' ? '未看' : '已看')}>{record.status === '已看' ? '标为未看' : '标为已看'}</button>}
+      {!episodic && record.status !== '已看' && (
+        <button
+          type="button"
+          className="mobile-primary-button"
+          disabled={record.isLocked}
+          onClick={() => onStatus('已看')}
+        >
+          标为已看
+        </button>
+      )}
       <button type="button" className="mobile-quiet-button" onClick={onLock}>{record.isLocked ? '解锁' : '锁定'}</button>
       <button type="button" className="mobile-quiet-button mobile-danger" disabled={record.isLocked} onClick={onDelete}>删除</button>
     </div>
@@ -644,33 +669,65 @@ function MobileRecordForm({ record, onSave, onDelete, onClose, onNotify }: { rec
   );
 }
 
+const LIST_BATCH_SIZE = 40;
+let cachedScrollTop = 0;
+let cachedVisibleCount = LIST_BATCH_SIZE;
+
 export default function MobileLibraryPage(props: MobileLibraryPageProps) {
   const { records, detailId, formMode, onDetail, onForm, onBack, onAdd, onUpdate, onDelete, onLock, onStatus, onEpisode, onNotify } = props;
   const [searchInput, setSearchInput] = useState('');
   const [search, setSearch] = useState('');
-  const [prefs, setPrefsState] = useState(DEFAULT_MOBILE_LIBRARY_PREFERENCES);
-  const [viewMode, setViewMode] = useState<'list' | 'poster'>('list');
+  const [prefs, setPrefsState] = useState<MobileLibraryPreferences>(() => {
+    return getCachedMobilePreferences() ?? DEFAULT_MOBILE_LIBRARY_PREFERENCES;
+  });
+  const [viewMode, setViewMode] = useState<'list' | 'poster'>(() => {
+    return getCachedMobileViewMode() ?? 'list';
+  });
+  const [visibleCount, setVisibleCount] = useState<number>(() => Math.max(LIST_BATCH_SIZE, cachedVisibleCount));
   const [filterOpen, setFilterOpen] = useState(false);
   const [actionsRecord, setActionsRecord] = useState<WatchRecord | null>(null);
   const actionsTriggerRef = useRef<HTMLButtonElement>(null);
   const contentRef = useRef<HTMLElement>(null);
-  const scrollTopRef = useRef(0);
+  const loadMoreRef = useRef<HTMLDivElement>(null);
+  const scrollTopRef = useRef(cachedScrollTop);
   const filterTriggerRef = useRef<HTMLButtonElement>(null);
+  const queryKey = useMemo(() => `${search}|${JSON.stringify(prefs)}|${viewMode}`, [prefs, search, viewMode]);
+  const prevQueryKeyRef = useRef(queryKey);
   useEffect(() => { const timer = window.setTimeout(() => setSearch(searchInput), 250); return () => window.clearTimeout(timer); }, [searchInput]);
   useEffect(() => {
+    if (prevQueryKeyRef.current !== queryKey) {
+      prevQueryKeyRef.current = queryKey;
+      cachedVisibleCount = LIST_BATCH_SIZE;
+      setVisibleCount(LIST_BATCH_SIZE);
+    }
+  }, [queryKey]);
+  useEffect(() => {
+    cachedVisibleCount = visibleCount;
+  }, [visibleCount]);
+  useEffect(() => {
+    return () => {
+      const container = document.querySelector<HTMLElement>('.mobile-content');
+      if (container) cachedScrollTop = container.scrollTop;
+    };
+  }, []);
+  useEffect(() => {
+    if (getCachedMobileViewMode() !== null) return;
     let active = true;
     void getSettingAsync('mobile_library_view_mode').then(val => {
       if (active && (val === 'poster' || val === 'list')) {
+        setCachedMobileViewMode(val);
         setViewMode(val);
       }
     }).catch(() => undefined);
     return () => { active = false; };
   }, []);
   const handleToggleViewMode = useCallback((mode: 'list' | 'poster') => {
+    setCachedMobileViewMode(mode);
     setViewMode(mode);
     void setSettingAsync('mobile_library_view_mode', mode).catch(() => undefined);
   }, []);
   useEffect(() => {
+    if (getCachedMobilePreferences() !== null) return;
     let active = true;
     void Promise.all([
       getSettingAsync(MOBILE_LIBRARY_PREFERENCES_KEY),
@@ -685,22 +742,56 @@ export default function MobileLibraryPage(props: MobileLibraryPageProps) {
           if (startupView === 'watching' && (!raw.includes('"statuses":') || parsed.statuses?.length === 0)) {
             normalized.statuses = ['在看'];
           }
-          setPrefsState(normalized);
+          setCachedMobilePreferences(normalized);
+          setPrefsState(prev => {
+            if (JSON.stringify(prev) === JSON.stringify(normalized)) return prev;
+            return normalized;
+          });
         } catch {
           onNotify('warning', '片库偏好读取失败，已使用默认设置。');
         }
       } else if (startupView === 'watching') {
-        setPrefsState(prev => ({ ...prev, statuses: ['在看'] }));
+        const watchingPrefs: MobileLibraryPreferences = {
+          ...DEFAULT_MOBILE_LIBRARY_PREFERENCES,
+          statuses: ['在看'],
+        };
+        setCachedMobilePreferences(watchingPrefs);
+        setPrefsState(prev => {
+          if (JSON.stringify(prev) === JSON.stringify(watchingPrefs)) return prev;
+          return watchingPrefs;
+        });
       }
     }).catch(() => {
       if (active) onNotify('warning', '片库偏好读取失败，已使用默认设置。');
     });
     return () => { active = false; };
   }, [onNotify]);
-  const setPrefs = useCallback((next: MobileLibraryPreferences) => { const normalized = normalizeMobilePreferences(next); setPrefsState(normalized); void setSettingAsync(MOBILE_LIBRARY_PREFERENCES_KEY, JSON.stringify(normalized)).catch(() => onNotify('warning', '片库偏好保存失败，本次操作仍已生效。')); }, [onNotify]);
+  const setPrefs = useCallback((next: MobileLibraryPreferences) => {
+    const normalized = normalizeMobilePreferences(next);
+    setCachedMobilePreferences(normalized);
+    setPrefsState(normalized);
+    void setSettingAsync(MOBILE_LIBRARY_PREFERENCES_KEY, JSON.stringify(normalized)).catch(() => onNotify('warning', '片库偏好保存失败，本次操作仍已生效。'));
+  }, [onNotify]);
   useEffect(() => { if (props.route !== 'library') return; const timer = window.requestAnimationFrame(() => { const container = document.querySelector<HTMLElement>('.mobile-content'); if (container) container.scrollTop = scrollTopRef.current; }); return () => window.cancelAnimationFrame(timer); }, [props.route]);
   const captureScroll = useCallback(() => { scrollTopRef.current = document.querySelector<HTMLElement>('.mobile-content')?.scrollTop ?? 0; }, []);
   const filtered = useMemo(() => applyMobileLibraryQuery(records, search, prefs), [records, search, prefs]);
+  const visibleRecords = useMemo(() => filtered.slice(0, visibleCount), [filtered, visibleCount]);
+  const hasMore = visibleCount < filtered.length;
+  useEffect(() => {
+    if (props.route !== 'library' || viewMode !== 'list' || !hasMore) return;
+    const sentinel = loadMoreRef.current;
+    if (!sentinel || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      entries => {
+        if (entries.some(entry => entry.isIntersecting)) {
+          setVisibleCount(prev => Math.min(prev + LIST_BATCH_SIZE, filtered.length));
+        }
+      },
+      { rootMargin: '600px 0px' },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [filtered.length, hasMore, props.route, viewMode]);
   const statusCounts = useMemo(() => {
     const counts = { '在看': 0, '未看': 0, '已看': 0 };
     for (const r of records) {
@@ -725,5 +816,5 @@ export default function MobileLibraryPage(props: MobileLibraryPageProps) {
   if (props.route === 'form' && formMode === 'edit' && !formRecord) return <section className="mobile-error" role="alert"><h1>记录不存在</h1><p>这条记录可能已被删除。</p><button type="button" className="mobile-primary-button" onClick={onBack}>返回片库</button></section>;
   if (props.route === 'form') return <MobileRecordForm record={formRecord} onSave={value => formRecord ? onUpdate(formRecord, value) : onAdd(value)} onDelete={() => { if (formRecord) void onDelete(formRecord); }} onClose={onBack} onNotify={onNotify} />;
   if (props.route === 'detail' && detailId && detail) return <DetailPage record={detail} onBack={onBack} onEdit={() => { if (!detail.isLocked) onForm('edit', detail); else onNotify('warning', '已锁定记录不能编辑。'); }} onDelete={() => void onDelete(detail)} onLock={() => void onLock(detail, !detail.isLocked)} onStatus={status => void onStatus(detail, status)} onEpisode={onEpisode} />;
-  return <section className="mobile-library" aria-labelledby="mobile-library-title" ref={contentRef}><LibraryToolbar search={searchInput} setSearch={value => { setSearchInput(value); if (!value) setSearch(''); }} prefs={prefs} setPrefs={setPrefs} onFilter={() => setFilterOpen(true)} filterTriggerRef={filterTriggerRef} filteredCount={filtered.length} totalCount={records.length} statusCounts={statusCounts} viewMode={viewMode} onToggleViewMode={handleToggleViewMode} />{emptyKind ? <EmptyState kind={emptyKind} onAdd={() => onForm('new')} /> : viewMode === 'poster' ? <MobilePosterWall records={filtered} onOpen={record => { captureScroll(); onDetail(record); }} onMore={(record, trigger) => openActions(record, trigger)} onStatus={(record, nextStatus) => void onStatus(record, nextStatus)} /> : <div className="mobile-record-list">{filtered.map(record => <RecordCard key={record.id} record={record} onOpen={() => { captureScroll(); onDetail(record); }} onMore={trigger => openActions(record, trigger)} onStatus={status => void onStatus(record, status)} onEpisode={onEpisode} />)}</div>}{filterOpen && <FilterSheet prefs={prefs} setPrefs={setPrefs} records={records} onClose={() => setFilterOpen(false)} returnFocusRef={filterTriggerRef} />}{actionsRecord && <MobileRecordActionsSheet record={actionsRecord} onEdit={() => openEdit(actionsRecord)} onLock={locked => toggleLock(actionsRecord, locked)} onDelete={() => deleteRecord(actionsRecord)} onClose={closeActions} returnFocusRef={actionsTriggerRef} />}</section>;
+  return <section className="mobile-library" aria-labelledby="mobile-library-title" ref={contentRef}><LibraryToolbar search={searchInput} setSearch={value => { setSearchInput(value); if (!value) setSearch(''); }} prefs={prefs} setPrefs={setPrefs} onFilter={() => setFilterOpen(true)} filterTriggerRef={filterTriggerRef} filteredCount={filtered.length} totalCount={records.length} statusCounts={statusCounts} viewMode={viewMode} onToggleViewMode={handleToggleViewMode} />{emptyKind ? <EmptyState kind={emptyKind} onAdd={() => onForm('new')} /> : viewMode === 'poster' ? <MobilePosterWall records={filtered} onOpen={record => { captureScroll(); onDetail(record); }} onMore={(record, trigger) => openActions(record, trigger)} onStatus={(record, nextStatus) => void onStatus(record, nextStatus)} /> : <div className="mobile-record-list">{visibleRecords.map(record => <RecordCard key={record.id} record={record} onOpen={() => { captureScroll(); onDetail(record); }} onMore={trigger => openActions(record, trigger)} onStatus={status => void onStatus(record, status)} onEpisode={onEpisode} />)}{hasMore && <div ref={loadMoreRef} style={{ padding: '16px 0', textAlign: 'center', color: '#6b7280', fontSize: '13px' }}>已显示 {visibleRecords.length} / {filtered.length}，下滑加载更多…</div>}</div>}{filterOpen && <FilterSheet prefs={prefs} setPrefs={setPrefs} records={records} onClose={() => setFilterOpen(false)} returnFocusRef={filterTriggerRef} />}{actionsRecord && <MobileRecordActionsSheet record={actionsRecord} onEdit={() => openEdit(actionsRecord)} onLock={locked => toggleLock(actionsRecord, locked)} onDelete={() => deleteRecord(actionsRecord)} onClose={closeActions} returnFocusRef={actionsTriggerRef} />}</section>;
 }

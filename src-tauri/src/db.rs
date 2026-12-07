@@ -58,6 +58,15 @@ pub fn init(paths: &AppPaths) -> Result<DbState, String> {
     })?;
     conn.pragma_update(None, "foreign_keys", "ON")
         .map_err(|error| error.to_string())?;
+    if let Err(error) = conn.pragma_update(None, "journal_mode", "WAL") {
+        log::warn!("Could not enable SQLite WAL mode: {error}");
+    }
+    if let Err(error) = conn.pragma_update(None, "synchronous", "NORMAL") {
+        log::warn!("Could not set SQLite synchronous=NORMAL: {error}");
+    }
+    if let Err(error) = conn.busy_timeout(std::time::Duration::from_secs(5)) {
+        log::warn!("Could not set SQLite busy_timeout: {error}");
+    }
 
     let current_version = existing_db_version(&conn).map_err(|error| error.to_string())?;
     if current_version > KNOWN_DOWNGRADE_VERSION {

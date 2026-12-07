@@ -1,6 +1,9 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Status, WatchRecord } from '../../../shared/types';
 import { displayTitlesOf } from '../../../shared/lib/displayTitle';
 import SafePosterImage from './SafePosterImage';
+
+const POSTER_BATCH_SIZE = 48;
 
 interface MobilePosterWallProps {
   records: WatchRecord[];
@@ -15,9 +18,35 @@ function titleOf(record: WatchRecord): string {
 }
 
 export default function MobilePosterWall({ records, onOpen, onMore }: MobilePosterWallProps) {
+  const listKey = `${records[0]?.id ?? ''}|${records.length}`;
+  const [pagination, setPagination] = useState({ key: listKey, count: POSTER_BATCH_SIZE });
+  const visibleCount = pagination.key === listKey ? pagination.count : POSTER_BATCH_SIZE;
+  const loadMoreRef = useRef<HTMLDivElement>(null);
+  const visibleRecords = useMemo(() => records.slice(0, visibleCount), [records, visibleCount]);
+  const hasMore = visibleCount < records.length;
+  useEffect(() => {
+    if (!hasMore) return;
+    const sentinel = loadMoreRef.current;
+    if (!sentinel || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      entries => {
+        if (entries.some(entry => entry.isIntersecting)) {
+          setPagination(prev => ({
+            key: listKey,
+            count: Math.min((prev.key === listKey ? prev.count : POSTER_BATCH_SIZE) + POSTER_BATCH_SIZE, records.length),
+          }));
+        }
+      },
+      { rootMargin: '600px 0px' },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMore, listKey, records.length]);
+
   return (
+    <>
     <div className="mobile-poster-grid" role="list" aria-label="海报墙列表">
-      {records.map(record => {
+      {visibleRecords.map(record => {
         const title = titleOf(record);
         return (
           <article
@@ -111,5 +140,14 @@ export default function MobilePosterWall({ records, onOpen, onMore }: MobilePost
         );
       })}
     </div>
+    {hasMore && (
+      <div
+        ref={loadMoreRef}
+        style={{ padding: '16px 0', textAlign: 'center', color: '#6b7280', fontSize: '13px' }}
+      >
+        已显示 {visibleRecords.length} / {records.length}，下滑加载更多…
+      </div>
+    )}
+    </>
   );
 }

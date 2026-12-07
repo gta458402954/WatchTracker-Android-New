@@ -56,44 +56,74 @@ fn setup_logging(paths: &AppPaths) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .register_uri_scheme_protocol("poster", |context, request| {
-            let path = request.uri().path();
-            let file_name = path.trim_start_matches('/');
+        .register_asynchronous_uri_scheme_protocol("poster", |context, request, responder| {
+            let file_name = request.uri().path().trim_start_matches('/').to_string();
+            let paths = context.app_handle().state::<AppPaths>().inner().clone();
 
-            // `poster://` 只应访问海报目录中的单个文件。拒绝目录、绝对路径和
-            // `..`，避免来自导入数据的 posterPath 跳出 posters 目录。
-            let paths = context.app_handle().state::<AppPaths>();
-            let full_path = match paths.poster_file(file_name) {
-                Ok(path) => path,
-                Err(_) => {
-                    return tauri::http::Response::builder()
-                        .status(400)
-                        .body(Vec::new())
-                        .unwrap();
+            tauri::async_runtime::spawn_blocking(move || {
+                // `poster://` 只应访问海报目录中的单个文件。拒绝目录、绝对路径和
+                // `..`，避免来自导入数据的 posterPath 跳出 posters 目录。
+                let mut full_path = match paths.poster_file(&file_name) {
+                    Ok(path) => path,
+                    Err(_) => {
+                        responder.respond(
+                            tauri::http::Response::builder()
+                                .status(400)
+                                .body(Vec::new())
+                                .unwrap(),
+                        );
+                        return;
+                    }
+                };
+
+                // 若请求的文件不存在（例如请求了缩略图 w92_xxx.jpg，但本地只缓存了基础图 xxx.jpg，反之亦然），自动尝试回退读取
+                if !full_path.is_file() {
+                    if let Some(stripped) = file_name.strip_prefix("w92_") {
+                        if let Ok(fallback) = paths.poster_file(stripped) {
+                            if fallback.is_file() {
+                                full_path = fallback;
+                            }
+                        }
+                    } else {
+                        let prefixed = format!("w92_{}", file_name);
+                        if let Ok(fallback) = paths.poster_file(&prefixed) {
+                            if fallback.is_file() {
+                                full_path = fallback;
+                            }
+                        }
+                    }
                 }
-            };
 
-            if !full_path.is_file() {
-                return tauri::http::Response::builder()
-                    .status(404)
-                    .body(Vec::new())
-                    .unwrap();
-            }
-
-            let (content, mime_type) = match poster_cache::read_valid(&full_path) {
-                Ok(value) => value,
-                Err(_) => {
-                    return tauri::http::Response::builder()
-                        .status(404)
-                        .body(Vec::new())
-                        .unwrap();
+                if !full_path.is_file() {
+                    responder.respond(
+                        tauri::http::Response::builder()
+                            .status(404)
+                            .body(Vec::new())
+                            .unwrap(),
+                    );
+                    return;
                 }
-            };
 
-            tauri::http::Response::builder()
-                .header("Content-Type", mime_type)
-                .body(content)
-                .unwrap()
+                let (content, mime_type) = match poster_cache::read_valid(&full_path) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        responder.respond(
+                            tauri::http::Response::builder()
+                                .status(404)
+                                .body(Vec::new())
+                                .unwrap(),
+                        );
+                        return;
+                    }
+                };
+
+                responder.respond(
+                    tauri::http::Response::builder()
+                        .header("Content-Type", mime_type)
+                        .body(content)
+                        .unwrap(),
+                );
+            });
         })
         .setup(|app| {
             let paths = AppPaths::resolve(app.handle())?;
@@ -117,20 +147,34 @@ pub fn run() {
             );
 
             let db_state = db::init(&paths)?;
-            if let Ok(conn) = db_state.conn.lock() {
-                if let Ok(records) = db::get_all_records(&conn) {
-                    if let Err(error) = poster_cache::cleanup_stale_temporary_files(&paths) {
-                        log::warn!("Could not clean stale poster temporary files: {error}");
-                    }
-                    if let Err(error) = poster_cache::enforce_capacity(&paths, &records) {
-                        log::warn!("Could not enforce poster cache capacity: {error}");
-                    }
-                }
-            }
 
             app.manage(paths);
             app.manage(db_state);
             app.manage(poster_cache::PosterDownloadState::default());
+
+            // 将海报缓存临时文件清理和容量检查延后到后台线程，避免阻塞冷启动主线程
+            let bg_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let bg_paths = bg_handle.state::<AppPaths>();
+                    let bg_db = bg_handle.state::<db::DbState>();
+                    if let Err(error) = poster_cache::cleanup_stale_temporary_files(&bg_paths) {
+                        log::warn!("Could not clean stale poster temporary files: {error}");
+                    }
+                    let records = bg_db
+                        .conn
+                        .lock()
+                        .ok()
+                        .and_then(|conn| db::get_all_records(&conn).ok());
+                    if let Some(records) = records {
+                        if let Err(error) = poster_cache::enforce_capacity(&bg_paths, &records) {
+                            log::warn!("Could not enforce poster cache capacity: {error}");
+                        }
+                    }
+                })
+                .await;
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -194,6 +238,7 @@ pub fn run() {
             commands::get_tmdb_detail,
             commands::get_tmdb_season_detail,
             commands::download_poster,
+            commands::get_missing_posters,
             commands::get_poster_cache_stats,
             commands::clean_poster_cache,
             commands::webdav_request,

@@ -3,8 +3,10 @@ use crate::models::WatchRecord;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::{Mutex, Semaphore};
@@ -17,6 +19,7 @@ const TEMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 pub struct PosterDownloadState {
     pub permits: Semaphore,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    downloads_since_gc: AtomicU64,
 }
 
 impl Default for PosterDownloadState {
@@ -24,6 +27,7 @@ impl Default for PosterDownloadState {
         Self {
             permits: Semaphore::new(4),
             locks: Mutex::new(HashMap::new()),
+            downloads_since_gc: AtomicU64::new(0),
         }
     }
 }
@@ -35,6 +39,11 @@ impl PosterDownloadState {
             .entry(file_name.to_string())
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    pub fn should_enforce_capacity(&self) -> bool {
+        let count = self.downloads_since_gc.fetch_add(1, Ordering::Relaxed) + 1;
+        count % 50 == 0
     }
 }
 
@@ -98,6 +107,23 @@ pub fn image_mime(bytes: &[u8]) -> Option<&'static str> {
     matches!(mime, "image/jpeg" | "image/png" | "image/webp").then_some(mime)
 }
 
+pub fn is_valid_image_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > POSTER_MAX_BYTES {
+        return false;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 32];
+    let Ok(bytes_read) = file.read(&mut header) else {
+        return false;
+    };
+    image_mime(&header[..bytes_read]).is_some()
+}
+
 pub fn read_valid(path: &Path) -> Result<(Vec<u8>, &'static str), String> {
     let metadata = fs::metadata(path).map_err(|_| "poster_cache_read_failed".to_string())?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > POSTER_MAX_BYTES {
@@ -153,6 +179,25 @@ pub fn cleanup_stale_temporary_files(paths: &AppPaths) -> Result<usize, String> 
     Ok(removed)
 }
 
+pub fn valid_file_names(paths: &AppPaths) -> Result<HashSet<String>, String> {
+    let mut result = HashSet::new();
+    let posters_dir = paths.posters();
+    if !posters_dir.exists() {
+        return Ok(result);
+    }
+    for entry in fs::read_dir(posters_dir).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let path = entry.path();
+        if !path.is_file() || is_temporary(&path) {
+            continue;
+        }
+        if is_valid_image_file(&path) {
+            result.insert(entry.file_name().to_string_lossy().to_string());
+        }
+    }
+    Ok(result)
+}
+
 pub fn stats(paths: &AppPaths, records: &[WatchRecord]) -> Result<PosterCacheStats, String> {
     let referenced = referenced_file_names(records);
     let mut result = PosterCacheStats {
@@ -172,7 +217,7 @@ pub fn stats(paths: &AppPaths, records: &[WatchRecord]) -> Result<PosterCacheSta
             continue;
         }
         let file_name = entry.file_name().to_string_lossy().to_string();
-        if read_valid(&path).is_err() {
+        if !is_valid_image_file(&path) {
             result.invalid_count += 1;
         } else {
             result.valid_count += 1;
@@ -219,6 +264,23 @@ pub fn enforce_capacity(
     paths: &AppPaths,
     records: &[WatchRecord],
 ) -> Result<PosterCacheStats, String> {
+    let mut fast_total: u64 = 0;
+    for entry in fs::read_dir(paths.posters()).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if let Ok(metadata) = entry.metadata() {
+            if metadata.is_file() {
+                fast_total = fast_total.saturating_add(metadata.len());
+            }
+        }
+    }
+    if fast_total <= CACHE_CAPACITY_BYTES {
+        return Ok(PosterCacheStats {
+            total_bytes: fast_total,
+            capacity_bytes: CACHE_CAPACITY_BYTES,
+            capacity_exceeded: false,
+            ..PosterCacheStats::default()
+        });
+    }
     let referenced = referenced_file_names(records);
     let current = stats(paths, records)?;
     if current.total_bytes <= CACHE_CAPACITY_BYTES {
