@@ -61,7 +61,9 @@ export async function conditionalValidatorForResource(
   }
   const propertyProbe = await probeDavEntityTagForResource(creds, proxy, resource, transport);
   const propertyEtag = propertyProbe.kind === 'etag' ? propertyProbe.etag : null;
-  if (responseEtag && propertyEtag === responseEtag) return { etag: responseEtag, header: 'dav-if' };
+  if (responseEtag && (!propertyEtag || propertyEtag === responseEtag)) {
+    return { etag: responseEtag, header: 'dav-if' };
+  }
   if (responseEtag && propertyEtag && propertyEtag !== responseEtag) throw new Error('remote_busy');
   throw new Error('conditional_write_unsupported');
 }
@@ -99,10 +101,9 @@ export async function readResourceWithBoundValidator(
     );
     const postReadDavEtag = postReadDavProbe.kind === 'etag' ? postReadDavProbe.etag : null;
     if (responseEtag) {
-      if (postReadDavEtag === responseEtag) {
+      if (!postReadDavEtag || postReadDavEtag === responseEtag) {
         return { response, validator: { etag: responseEtag, header: 'dav-if' } };
       }
-      if (!postReadDavEtag) return { response, validator: null };
       previousDavObservation = postReadDavEtag;
       response = undefined;
       continue;
