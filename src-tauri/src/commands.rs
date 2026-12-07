@@ -6,7 +6,7 @@ use crate::recovery_points;
 use crate::sync_state;
 use serde_json::Value;
 use std::fs;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 fn lock_database(
     state: &DbState,
@@ -75,9 +75,14 @@ pub fn get_database_compatibility(state: State<DbState>) -> Option<DatabaseCompa
 }
 
 #[tauri::command]
-pub fn get_all_records(state: State<DbState>) -> Result<Vec<WatchRecord>, crate::error::AppError> {
-    let conn = lock_database(state.inner())?;
-    Ok(db::get_all_records(&conn)?)
+pub async fn get_all_records(app: AppHandle) -> Result<Vec<WatchRecord>, crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<DbState>();
+        let conn = lock_database(state.inner())?;
+        Ok(db::get_all_records(&conn)?)
+    })
+    .await
+    .map_err(|error| crate::error::AppError::ConcurrencyError(error.to_string()))?
 }
 
 /// Creates the deterministic M0 WebView poster fixture inside the app
@@ -149,19 +154,29 @@ pub fn delete_record(state: State<DbState>, id: String) -> Result<(), crate::err
 }
 
 #[tauri::command]
-pub fn get_collections(
-    state: State<DbState>,
+pub async fn get_collections(
+    app: AppHandle,
 ) -> Result<Vec<crate::collections::Collection>, crate::error::AppError> {
-    let conn = lock_database(state.inner())?;
-    crate::collections::all(&conn)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<DbState>();
+        let conn = lock_database(state.inner())?;
+        crate::collections::all(&conn)
+    })
+    .await
+    .map_err(|error| crate::error::AppError::ConcurrencyError(error.to_string()))?
 }
 
 #[tauri::command]
-pub fn get_collection_members(
-    state: State<DbState>,
+pub async fn get_collection_members(
+    app: AppHandle,
 ) -> Result<Vec<crate::collections::CollectionMember>, crate::error::AppError> {
-    let conn = lock_database(state.inner())?;
-    crate::collections::all_members(&conn)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<DbState>();
+        let conn = lock_database(state.inner())?;
+        crate::collections::all_members(&conn)
+    })
+    .await
+    .map_err(|error| crate::error::AppError::ConcurrencyError(error.to_string()))?
 }
 
 #[tauri::command]
@@ -445,28 +460,38 @@ pub fn replace_all_records(
 }
 
 #[tauri::command]
-pub fn get_sync_snapshot(
-    state: State<DbState>,
-    paths: State<AppPaths>,
+pub async fn get_sync_snapshot(
+    app: AppHandle,
 ) -> Result<sync_state::SyncSnapshot, crate::error::AppError> {
-    let mut conn = lock_database(state.inner())?;
-    crate::sync_targets::ensure_migrated(&mut conn, paths.inner())?;
-    sync_state::snapshot(&conn)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<DbState>();
+        let paths = app.state::<AppPaths>();
+        let mut conn = lock_database(state.inner())?;
+        crate::sync_targets::ensure_migrated(&mut conn, paths.inner())?;
+        sync_state::snapshot(&conn)
+    })
+    .await
+    .map_err(|error| crate::error::AppError::ConcurrencyError(error.to_string()))?
 }
 
 #[tauri::command]
-pub fn get_sync_runtime_state(
-    state: State<DbState>,
-    paths: State<AppPaths>,
+pub async fn get_sync_runtime_state(
+    app: AppHandle,
 ) -> Result<sync_state::SyncRuntimeState, crate::error::AppError> {
-    let mut conn = lock_database(state.inner())?;
-    if let Err(error) = crate::sync_targets::ensure_migrated(&mut conn, paths.inner()) {
-        if error.to_string().contains("target_migration_required") {
-            return sync_state::runtime_state(&conn);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<DbState>();
+        let paths = app.state::<AppPaths>();
+        let mut conn = lock_database(state.inner())?;
+        if let Err(error) = crate::sync_targets::ensure_migrated(&mut conn, paths.inner()) {
+            if error.to_string().contains("target_migration_required") {
+                return sync_state::runtime_state(&conn);
+            }
+            return Err(error);
         }
-        return Err(error);
-    }
-    sync_state::runtime_state(&conn)
+        sync_state::runtime_state(&conn)
+    })
+    .await
+    .map_err(|error| crate::error::AppError::ConcurrencyError(error.to_string()))?
 }
 
 #[tauri::command]
@@ -650,22 +675,32 @@ pub fn vacuum_db(state: State<DbState>) -> Result<(), crate::error::AppError> {
 }
 
 #[tauri::command]
-pub fn get_setting(
-    state: State<DbState>,
+pub async fn get_setting(
+    app: AppHandle,
     key: String,
 ) -> Result<Option<String>, crate::error::AppError> {
-    let conn = lock_database(state.inner())?;
-    Ok(db::get_setting(&conn, key)?)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<DbState>();
+        let conn = lock_database(state.inner())?;
+        Ok(db::get_setting(&conn, key)?)
+    })
+    .await
+    .map_err(|error| crate::error::AppError::ConcurrencyError(error.to_string()))?
 }
 
 #[tauri::command]
-pub fn set_setting(
-    state: State<DbState>,
+pub async fn set_setting(
+    app: AppHandle,
     key: String,
     value: String,
 ) -> Result<(), crate::error::AppError> {
-    let conn = lock_database(state.inner())?;
-    Ok(db::set_setting(&conn, key, value)?)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<DbState>();
+        let conn = lock_database(state.inner())?;
+        Ok(db::set_setting(&conn, key, value)?)
+    })
+    .await
+    .map_err(|error| crate::error::AppError::ConcurrencyError(error.to_string()))?
 }
 
 fn tmdb_secret(
@@ -819,7 +854,7 @@ pub async fn get_tmdb_season_detail(
 
 #[tauri::command]
 pub async fn download_poster(
-    state: State<'_, DbState>,
+    app: AppHandle,
     paths: State<'_, AppPaths>,
     poster_state: State<'_, crate::poster_cache::PosterDownloadState>,
     path: String,
@@ -829,46 +864,64 @@ pub async fn download_poster(
     let result = net::download_poster(&paths, &poster_state, path, size, proxy)
         .await
         .map_err(crate::error::AppError::General)?;
-    match lock_database(&state).and_then(|conn| {
-        let records = db::get_all_records(&conn)?;
-        crate::poster_cache::enforce_capacity(&paths, &records)
-            .map_err(crate::error::AppError::General)
-    }) {
-        Ok(_) => {}
-        Err(error) => log::warn!("Could not enforce poster cache capacity after download: {error}"),
+    if poster_state.should_enforce_capacity() {
+        let bg_app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let state = bg_app.state::<DbState>();
+            let bg_paths = bg_app.state::<AppPaths>();
+            let records = match lock_database(state.inner()) {
+                Ok(conn) => db::get_all_records(&conn).ok(),
+                Err(_) => None,
+            };
+            if let Some(records) = records {
+                if let Err(error) = crate::poster_cache::enforce_capacity(&bg_paths, &records) {
+                    log::warn!("Could not enforce poster cache capacity after download: {error}");
+                }
+            }
+        });
     }
     Ok(result)
 }
 
 #[tauri::command]
-pub fn get_missing_posters(
-    paths: State<'_, AppPaths>,
+pub async fn get_missing_posters(
+    app: AppHandle,
     poster_paths: Vec<String>,
     size: Option<String>,
 ) -> Result<Vec<String>, crate::error::AppError> {
-    let size = size.unwrap_or_else(|| "w342".to_string());
-    let valid = crate::poster_cache::valid_file_names(&paths)
-        .map_err(crate::error::AppError::General)?;
-    let mut missing = Vec::new();
-    for path in poster_paths {
-        let is_cached = crate::poster_cache::normalized_file_name(&path, &size)
-            .map(|name| valid.contains(&name))
-            .unwrap_or(false);
-        if !is_cached {
-            missing.push(path);
+    tauri::async_runtime::spawn_blocking(move || {
+        let paths = app.state::<AppPaths>();
+        let size = size.unwrap_or_else(|| "w342".to_string());
+        let valid = crate::poster_cache::valid_file_names(&paths)
+            .map_err(crate::error::AppError::General)?;
+        let mut missing = Vec::new();
+        for path in poster_paths {
+            let is_cached = crate::poster_cache::normalized_file_name(&path, &size)
+                .map(|name| valid.contains(&name))
+                .unwrap_or(false);
+            if !is_cached {
+                missing.push(path);
+            }
         }
-    }
-    Ok(missing)
+        Ok(missing)
+    })
+    .await
+    .map_err(|error| crate::error::AppError::ConcurrencyError(error.to_string()))?
 }
 
 #[tauri::command]
-pub fn get_poster_cache_stats(
-    state: State<'_, DbState>,
-    paths: State<'_, AppPaths>,
+pub async fn get_poster_cache_stats(
+    app: AppHandle,
 ) -> Result<crate::poster_cache::PosterCacheStats, crate::error::AppError> {
-    let conn = lock_database(&state)?;
-    let records = db::get_all_records(&conn)?;
-    crate::poster_cache::stats(&paths, &records).map_err(crate::error::AppError::General)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<DbState>();
+        let paths = app.state::<AppPaths>();
+        let conn = lock_database(state.inner())?;
+        let records = db::get_all_records(&conn)?;
+        crate::poster_cache::stats(&paths, &records).map_err(crate::error::AppError::General)
+    })
+    .await
+    .map_err(|error| crate::error::AppError::ConcurrencyError(error.to_string()))?
 }
 
 #[tauri::command]

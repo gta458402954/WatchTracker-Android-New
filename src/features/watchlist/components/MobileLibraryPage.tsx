@@ -1,6 +1,6 @@
 import ViewingDateField from '../record-form/ViewingDateField';
 import { validViewingDateDraft, viewingDatePrecision, viewingDateText } from '../../../shared/lib/viewingDate';
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from 'react';
 import type { MobileRoute } from '../../../platform/navigation';
 import type { MediaType, Status, WatchRecord } from '../../../shared/types';
 import { MEDIA_TYPE_VALUES, STATUS_VALUES } from '../../../shared/types';
@@ -204,8 +204,9 @@ function LibraryToolbar({
   </>;
 }
 
-function RecordCard({ record, onOpen, onStatus, onMore, onEpisode }: { record: WatchRecord; onOpen: () => void; onStatus: (status: Status) => void; onMore: (trigger: HTMLButtonElement) => void; onEpisode: MobileEpisodeActionHandler }) {
-  const title = titleOf(record);
+const RecordCard = memo(function RecordCard({ record, onOpen, onStatus, onMore, onEpisode }: { record: WatchRecord; onOpen: () => void; onStatus: (status: Status) => void; onMore: (trigger: HTMLButtonElement) => void; onEpisode: MobileEpisodeActionHandler }) {
+  const titles = displayTitlesOf(record);
+  const title = titles.primary || titles.secondary || '未命名记录';
   const episodic = isMobileEpisodeTrackable(record);
   return <article className="mobile-record-card" data-record-id={record.id}>
     <div className="mobile-record-card-main">
@@ -213,7 +214,7 @@ function RecordCard({ record, onOpen, onStatus, onMore, onEpisode }: { record: W
         {record.posterPath ? <SafePosterImage posterPath={record.posterPath} alt={`${title} 海报`} className="mobile-record-thumbnail" compact autoDownload={false} /> : <div className="mobile-record-thumbnail mobile-poster-fallback" aria-label={`${title} 无海报`}>无图</div>}
         <div className="mobile-record-card-body">
           <div className="mobile-record-title">{title}</div>
-          {displayTitlesOf(record).secondary && <div className="mobile-record-subtitle">{displayTitlesOf(record).secondary}</div>}
+          {titles.secondary && <div className="mobile-record-subtitle">{titles.secondary}</div>}
           <div className="mobile-record-meta">
             <span className="mobile-meta-tag">{record.mediaType}</span>
             <span className={`mobile-meta-tag mobile-status-tag ${record.status === '在看' ? 'watching' : record.status === '已看' ? 'watched' : 'unwatched'}`}>{record.status}</span>
@@ -258,7 +259,7 @@ function RecordCard({ record, onOpen, onStatus, onMore, onEpisode }: { record: W
       </div>
     ) : null}
   </article>;
-}
+});
 
 function DetailPage({ record, onBack, onEdit, onDelete, onLock, onStatus, onEpisode }: { record: WatchRecord; onBack: () => void; onEdit: () => void; onDelete: () => void; onLock: () => void; onStatus: (status: Status) => void; onEpisode: MobileEpisodeActionHandler }) {
   const title = titleOf(record);
@@ -668,7 +669,9 @@ function MobileRecordForm({ record, onSave, onDelete, onClose, onNotify }: { rec
   );
 }
 
+const LIST_BATCH_SIZE = 40;
 let cachedScrollTop = 0;
+let cachedVisibleCount = LIST_BATCH_SIZE;
 
 export default function MobileLibraryPage(props: MobileLibraryPageProps) {
   const { records, detailId, formMode, onDetail, onForm, onBack, onAdd, onUpdate, onDelete, onLock, onStatus, onEpisode, onNotify } = props;
@@ -680,13 +683,27 @@ export default function MobileLibraryPage(props: MobileLibraryPageProps) {
   const [viewMode, setViewMode] = useState<'list' | 'poster'>(() => {
     return getCachedMobileViewMode() ?? 'list';
   });
+  const [visibleCount, setVisibleCount] = useState<number>(() => Math.max(LIST_BATCH_SIZE, cachedVisibleCount));
   const [filterOpen, setFilterOpen] = useState(false);
   const [actionsRecord, setActionsRecord] = useState<WatchRecord | null>(null);
   const actionsTriggerRef = useRef<HTMLButtonElement>(null);
   const contentRef = useRef<HTMLElement>(null);
+  const loadMoreRef = useRef<HTMLDivElement>(null);
   const scrollTopRef = useRef(cachedScrollTop);
   const filterTriggerRef = useRef<HTMLButtonElement>(null);
+  const queryKey = useMemo(() => `${search}|${JSON.stringify(prefs)}|${viewMode}`, [prefs, search, viewMode]);
+  const prevQueryKeyRef = useRef(queryKey);
   useEffect(() => { const timer = window.setTimeout(() => setSearch(searchInput), 250); return () => window.clearTimeout(timer); }, [searchInput]);
+  useEffect(() => {
+    if (prevQueryKeyRef.current !== queryKey) {
+      prevQueryKeyRef.current = queryKey;
+      cachedVisibleCount = LIST_BATCH_SIZE;
+      setVisibleCount(LIST_BATCH_SIZE);
+    }
+  }, [queryKey]);
+  useEffect(() => {
+    cachedVisibleCount = visibleCount;
+  }, [visibleCount]);
   useEffect(() => {
     return () => {
       const container = document.querySelector<HTMLElement>('.mobile-content');
@@ -694,6 +711,7 @@ export default function MobileLibraryPage(props: MobileLibraryPageProps) {
     };
   }, []);
   useEffect(() => {
+    if (getCachedMobileViewMode() !== null) return;
     let active = true;
     void getSettingAsync('mobile_library_view_mode').then(val => {
       if (active && (val === 'poster' || val === 'list')) {
@@ -709,6 +727,7 @@ export default function MobileLibraryPage(props: MobileLibraryPageProps) {
     void setSettingAsync('mobile_library_view_mode', mode).catch(() => undefined);
   }, []);
   useEffect(() => {
+    if (getCachedMobilePreferences() !== null) return;
     let active = true;
     void Promise.all([
       getSettingAsync(MOBILE_LIBRARY_PREFERENCES_KEY),
@@ -756,6 +775,23 @@ export default function MobileLibraryPage(props: MobileLibraryPageProps) {
   useEffect(() => { if (props.route !== 'library') return; const timer = window.requestAnimationFrame(() => { const container = document.querySelector<HTMLElement>('.mobile-content'); if (container) container.scrollTop = scrollTopRef.current; }); return () => window.cancelAnimationFrame(timer); }, [props.route]);
   const captureScroll = useCallback(() => { scrollTopRef.current = document.querySelector<HTMLElement>('.mobile-content')?.scrollTop ?? 0; }, []);
   const filtered = useMemo(() => applyMobileLibraryQuery(records, search, prefs), [records, search, prefs]);
+  const visibleRecords = useMemo(() => filtered.slice(0, visibleCount), [filtered, visibleCount]);
+  const hasMore = visibleCount < filtered.length;
+  useEffect(() => {
+    if (props.route !== 'library' || viewMode !== 'list' || !hasMore) return;
+    const sentinel = loadMoreRef.current;
+    if (!sentinel || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      entries => {
+        if (entries.some(entry => entry.isIntersecting)) {
+          setVisibleCount(prev => Math.min(prev + LIST_BATCH_SIZE, filtered.length));
+        }
+      },
+      { rootMargin: '600px 0px' },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [filtered.length, hasMore, props.route, viewMode]);
   const statusCounts = useMemo(() => {
     const counts = { '在看': 0, '未看': 0, '已看': 0 };
     for (const r of records) {
@@ -780,5 +816,5 @@ export default function MobileLibraryPage(props: MobileLibraryPageProps) {
   if (props.route === 'form' && formMode === 'edit' && !formRecord) return <section className="mobile-error" role="alert"><h1>记录不存在</h1><p>这条记录可能已被删除。</p><button type="button" className="mobile-primary-button" onClick={onBack}>返回片库</button></section>;
   if (props.route === 'form') return <MobileRecordForm record={formRecord} onSave={value => formRecord ? onUpdate(formRecord, value) : onAdd(value)} onDelete={() => { if (formRecord) void onDelete(formRecord); }} onClose={onBack} onNotify={onNotify} />;
   if (props.route === 'detail' && detailId && detail) return <DetailPage record={detail} onBack={onBack} onEdit={() => { if (!detail.isLocked) onForm('edit', detail); else onNotify('warning', '已锁定记录不能编辑。'); }} onDelete={() => void onDelete(detail)} onLock={() => void onLock(detail, !detail.isLocked)} onStatus={status => void onStatus(detail, status)} onEpisode={onEpisode} />;
-  return <section className="mobile-library" aria-labelledby="mobile-library-title" ref={contentRef}><LibraryToolbar search={searchInput} setSearch={value => { setSearchInput(value); if (!value) setSearch(''); }} prefs={prefs} setPrefs={setPrefs} onFilter={() => setFilterOpen(true)} filterTriggerRef={filterTriggerRef} filteredCount={filtered.length} totalCount={records.length} statusCounts={statusCounts} viewMode={viewMode} onToggleViewMode={handleToggleViewMode} />{emptyKind ? <EmptyState kind={emptyKind} onAdd={() => onForm('new')} /> : viewMode === 'poster' ? <MobilePosterWall records={filtered} onOpen={record => { captureScroll(); onDetail(record); }} onMore={(record, trigger) => openActions(record, trigger)} onStatus={(record, nextStatus) => void onStatus(record, nextStatus)} /> : <div className="mobile-record-list">{filtered.map(record => <RecordCard key={record.id} record={record} onOpen={() => { captureScroll(); onDetail(record); }} onMore={trigger => openActions(record, trigger)} onStatus={status => void onStatus(record, status)} onEpisode={onEpisode} />)}</div>}{filterOpen && <FilterSheet prefs={prefs} setPrefs={setPrefs} records={records} onClose={() => setFilterOpen(false)} returnFocusRef={filterTriggerRef} />}{actionsRecord && <MobileRecordActionsSheet record={actionsRecord} onEdit={() => openEdit(actionsRecord)} onLock={locked => toggleLock(actionsRecord, locked)} onDelete={() => deleteRecord(actionsRecord)} onClose={closeActions} returnFocusRef={actionsTriggerRef} />}</section>;
+  return <section className="mobile-library" aria-labelledby="mobile-library-title" ref={contentRef}><LibraryToolbar search={searchInput} setSearch={value => { setSearchInput(value); if (!value) setSearch(''); }} prefs={prefs} setPrefs={setPrefs} onFilter={() => setFilterOpen(true)} filterTriggerRef={filterTriggerRef} filteredCount={filtered.length} totalCount={records.length} statusCounts={statusCounts} viewMode={viewMode} onToggleViewMode={handleToggleViewMode} />{emptyKind ? <EmptyState kind={emptyKind} onAdd={() => onForm('new')} /> : viewMode === 'poster' ? <MobilePosterWall records={filtered} onOpen={record => { captureScroll(); onDetail(record); }} onMore={(record, trigger) => openActions(record, trigger)} onStatus={(record, nextStatus) => void onStatus(record, nextStatus)} /> : <div className="mobile-record-list">{visibleRecords.map(record => <RecordCard key={record.id} record={record} onOpen={() => { captureScroll(); onDetail(record); }} onMore={trigger => openActions(record, trigger)} onStatus={status => void onStatus(record, status)} onEpisode={onEpisode} />)}{hasMore && <div ref={loadMoreRef} style={{ padding: '16px 0', textAlign: 'center', color: '#6b7280', fontSize: '13px' }}>已显示 {visibleRecords.length} / {filtered.length}，下滑加载更多…</div>}</div>}{filterOpen && <FilterSheet prefs={prefs} setPrefs={setPrefs} records={records} onClose={() => setFilterOpen(false)} returnFocusRef={filterTriggerRef} />}{actionsRecord && <MobileRecordActionsSheet record={actionsRecord} onEdit={() => openEdit(actionsRecord)} onLock={locked => toggleLock(actionsRecord, locked)} onDelete={() => deleteRecord(actionsRecord)} onClose={closeActions} returnFocusRef={actionsTriggerRef} />}</section>;
 }
